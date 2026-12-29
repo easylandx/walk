@@ -3,7 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
-<title>Inside 360</title>
+<title>Walk</title>
+<meta name="description" content="Pick a place or a subject and walk into it.">
+<meta name="theme-color" content="#0c0f12">
+<meta name="apple-mobile-web-app-title" content="Walk">
+<meta property="og:title" content="Walk">
+<meta property="og:description" content="Pick a place or a subject and walk into it.">
+<meta property="og:url" content="https://easylandx.github.io/walk/">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23161108'/><circle cx='50' cy='50' r='30' fill='none' stroke='%23e8b04b' stroke-width='7'/><ellipse cx='50' cy='50' rx='30' ry='11' fill='none' stroke='%23e8b04b' stroke-width='5'/></svg>">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%;overflow:hidden;background:#0c0f12;color:#f2efe8;font:14px system-ui,sans-serif}
@@ -40,9 +47,9 @@ p{opacity:.7;margin:4px 0 16px}
 <div id="joy"><div id="knob"></div></div>
 
 <div id="menu" class="panel">
-  <h1>Inside 360</h1>
+  <h1>Walk</h1>
   <p>Pick a scene or type a subject, then walk into it.</p>
-  <div class="row"><button type="button" id="m360" class="on">360 · stand inside</button><button type="button" id="mdream">Dream Walk · photos</button></div>
+  <div class="row"><button type="button" id="m360" class="on">360 · stand inside</button><button type="button" id="msur">Surround · photos</button><button type="button" id="mdream">Dream Walk · photos</button></div>
   <form class="row" id="form">
     <input id="q" placeholder="Rome, cave, library, Tokyo…" autocomplete="off">
     <button class="go">Enter</button>
@@ -194,14 +201,14 @@ const dust = new THREE.Points(new THREE.BufferGeometry().setAttribute('position'
   new THREE.PointsMaterial({color:0xe8b04b, size:.05, transparent:true, opacity:.7}));
 dream.add(dust);
 
-async function commonsPhotos(q){
+async function commonsPhotos(q, extra=''){
   const j = await getJSON('https://commons.wikimedia.org/w/api.php?' + new URLSearchParams({
     action:'query', format:'json', origin:'*', generator:'search', gsrnamespace:6, gsrlimit:40,
-    gsrsearch:`${q} filetype:bitmap filew:>900`, prop:'imageinfo', iiprop:'url|size|extmetadata', iiurlwidth:960}));
+    gsrsearch:`${q} filetype:bitmap filew:>900 ${extra}`, prop:'imageinfo', iiprop:'url|size|extmetadata', iiurlwidth:960}));
   return Object.values(j.query?.pages || {}).sort((a,b) => a.index-b.index).flatMap(p => {
     const i=p.imageinfo?.[0]; if(!i) return [];
     const m=i.extmetadata||{};
-    return [{src:'Wikimedia', title:p.title.replace(/^File:|\.\w+$/g,''), url:i.thumburl||i.url, page:i.descriptionurl,
+    return [{src:'Wikimedia', ratio:i.width/i.height, title:p.title.replace(/^File:|\.\w+$/g,''), url:i.thumburl||i.url, page:i.descriptionurl,
       by:plain(m.Artist?.value), lic:m.LicenseShortName?.value||''}];
   });
 }
@@ -291,21 +298,139 @@ function updateDream(t){
   if (best && best!==shown){ shown=best; credit(best.userData.item); }
 }
 
+/* ---------- surround: ordinary photos joined into a ring around you ---------- */
+const RING = 6, ARC = Math.PI*2/RING, BLEND = ARC*.17;
+const TH = Math.tan(ARC/2 + BLEND + .03), TV = TH*.75;      // each photo is cropped to 4:3
+let rooms = [], facing = -1, ring = null;
+
+const bakeSize = Math.min(renderer.capabilities.maxTextureSize, 4096);
+let target;
+const bakeMat = new THREE.ShaderMaterial({
+  transparent:true, depthTest:false, depthWrite:false,
+  uniforms:{map:{value:null}, soft:{value:null}, center:{value:0}, first:{value:0}, last:{value:0},
+    sky:{value:new THREE.Vector3()}, ground:{value:new THREE.Vector3()}},
+  vertexShader:`varying vec2 u; void main(){ u=uv; gl_Position=vec4(position.xy,0.,1.); }`,
+  fragmentShader:`uniform sampler2D map, soft; uniform float center, first, last; uniform vec3 sky, ground; varying vec2 u;
+    const float PI=3.14159265, H=${(ARC/2).toFixed(6)}, B=${BLEND.toFixed(6)}, TH=${TH.toFixed(6)}, TV=${TV.toFixed(6)};
+    void main(){
+      float az=(u.x-.5)*2.*PI, el=clamp((u.y-.5)*PI,-1.55,1.55);
+      float d=mod(az-center+PI,2.*PI)-PI;
+      if(d < -H-B || d > H+B) discard;
+      float a = first>.5 ? 1. : smoothstep(-H-B,-H+B,d);
+      if(last>.5) a *= 1.-smoothstep(H-B,H+B,d);
+      vec2 t=vec2(.5+tan(d)/(2.*TH), .5+tan(el)/cos(d)/(2.*TV));
+      vec3 c;
+      if(t.y<0.){                       // floor: a soft reflection of the photo
+        float k=-t.y; vec2 r=vec2(t.x,min(k,1.));
+        c=mix(texture2D(map,r).rgb, texture2D(soft,r).rgb, smoothstep(0.,.35,k));
+        c=mix(c*(1.-.25*smoothstep(0.,.6,k)), ground, smoothstep(.1,.9,k));
+      } else if(t.y>1.){                // sky: the top edge melting into one colour
+        float k=t.y-1.; vec2 r=vec2(t.x,1.);
+        c=mix(texture2D(map,r).rgb, texture2D(soft,r).rgb, smoothstep(0.,.1,k));
+        c=mix(c, sky, smoothstep(.05,.9,k));
+      } else c=texture2D(map,t).rgb;
+      gl_FragColor=vec4(c,a);
+    }`
+});
+const bakeScene = new THREE.Scene(), bakeCam = new THREE.Camera();
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), bakeMat);
+quad.frustumCulled = false; bakeScene.add(quad);
+
+function prepare(img){
+  const sw = Math.min(img.width, img.height*4/3), sh = sw*.75;          // centre crop
+  const canvas = (w,h) => Object.assign(document.createElement('canvas'), {width:w, height:h});
+  const sharp = canvas(1280,960), tiny = canvas(24,18);
+  sharp.getContext('2d').drawImage(img, (img.width-sw)/2, (img.height-sh)/2, sw, sh, 0, 0, 1280, 960);
+  const g = tiny.getContext('2d'); g.drawImage(sharp,0,0,24,18);
+  const mean = y => { const d=g.getImageData(0,y,24,3).data, out=[0,0,0];
+    for(let i=0;i<d.length;i+=4) for(let c=0;c<3;c++) out[c]+=d[i+c]/255/(d.length/4);
+    return out; };
+  const tex = c => { const t=new THREE.CanvasTexture(c); t.generateMipmaps=false; t.minFilter=THREE.LinearFilter; return t; };
+  return {map:tex(sharp), soft:tex(tiny), sky:mean(0), ground:mean(15)};
+}
+
+function bake(list){                       // list: [{img, item}], repeated if fewer than six
+  const parts = list.map(p => prepare(p.img));
+  const avg = k => [0,1,2].map(c => parts.reduce((n,p) => n+p[k][c], 0)/parts.length);
+  target ||= new THREE.WebGLRenderTarget(bakeSize, bakeSize/2, {depthBuffer:false, wrapS:THREE.RepeatWrapping});
+  const u = bakeMat.uniforms;
+  u.sky.value.fromArray(avg('sky')); u.ground.value.fromArray(avg('ground'));
+  renderer.autoClear = false;
+  renderer.setRenderTarget(target);
+  for (let k=0;k<RING;k++){
+    const p = parts[k % parts.length];
+    u.map.value=p.map; u.soft.value=p.soft;
+    u.center.value = -Math.PI/2 + k*ARC;   // photo 0 starts straight ahead
+    u.first.value = k===0 ? 1 : 0; u.last.value = k===RING-1 ? 1 : 0;
+    renderer.render(bakeScene, bakeCam);
+  }
+  renderer.setRenderTarget(null);
+  renderer.autoClear = true;
+  parts.forEach(p => { p.map.dispose(); p.soft.dispose(); });
+  if (mat.uniforms.map.value !== target.texture) mat.uniforms.map.value?.dispose();
+  mat.uniforms.map.value = target.texture;
+  mat.uniforms.fade.value = 0;
+  me.set(0,0); yaw = pitch = 0;
+  ring = list.map(p => p.item); facing = -1;
+}
+
+function creditFacing(){
+  if (!ring) return;
+  const k = ((Math.round(-yaw/ARC) % RING) + RING) % RING;
+  if (k!==facing){ facing=k; credit(ring[k % ring.length]); }
+}
+
+async function openRoom(n){
+  const id = ++loadId;
+  note('Building your surround…');
+  const got = await Promise.all(rooms[n].map(item => loadImage(item.url).then(img => ({img,item}), () => null)));
+  if (id !== loadId) return;
+  const list = got.filter(Boolean);
+  if (!list.length) return note('Those photos would not load. Try another set or subject.', 5000);
+  bake(list); note('Look around and walk ↑', 3000);
+  [...$('strip').children].forEach((el,i) => el.classList.toggle('on', i===n));
+}
+
+async function searchSurround(q){
+  const id = ++searchId; ++loadId;
+  $('menu').hidden = true; rooms=[]; ring=null; $('strip').replaceChildren();
+  $('info').textContent = 'Surround: '+q; note(`Gathering “${q}”…`);
+  const jobs = [['Wikimedia', t => commonsPhotos(t,'filemime:image/jpeg')], ['Internet Archive', archivePhotos]].filter(([n]) => active.has(n));
+  if (!jobs.length) jobs.push(['Wikimedia', t => commonsPhotos(t,'filemime:image/jpeg')]);
+  const out = await Promise.allSettled(jobs.map(([,f]) => f(q)));
+  if (id !== searchId) return;
+  const lists = out.map(o => o.value||[]), items=[];
+  for (let k=0;k<40;k++) for (const l of lists) if(l[k]) items.push(l[k]);
+  const failed = jobs.filter((_,k) => out[k].status==='rejected').map(j => j[0]);
+  if (!items.length) return note(failed.length ? `Could not reach: ${failed.join(', ')}` : 'No photos found. Try another word.', 6000);
+  items.sort((a,b) => (b.ratio>=1.2) - (a.ratio>=1.2));           // landscape photos first
+  for (let i=0;i<items.length && rooms.length<6;i+=RING) rooms.push(items.slice(i,i+RING));
+  $('strip').replaceChildren(...rooms.map((r,n) => {
+    const im = new Image(); im.src=r[0].url; im.alt=im.title=`Set ${n+1}`; im.onclick=()=>openRoom(n); return im;
+  }));
+  await openRoom(0);
+}
+
 function setMode(m){
   mode=m; me.set(0,0); yaw=pitch=0;
-  $('m360').classList.toggle('on', m==='360'); $('mdream').classList.toggle('on', m==='dream');
+  $('m360').classList.toggle('on', m==='360'); $('msur').classList.toggle('on', m==='surround'); $('mdream').classList.toggle('on', m==='dream');
   $('strip').hidden = m==='dream';
-  [...$('sources').children].forEach(b => b.hidden = m==='dream' && b.textContent==='Poly Haven');
+  [...$('sources').children].forEach(b => b.hidden = m!=='360' && b.textContent==='Poly Haven');
 }
-const run = q => { lastQ=q; mode==='dream' ? searchDream(q) : search(q); };
+const run = q => { lastQ=q; mode==='dream' ? searchDream(q) : mode==='surround' ? searchSurround(q) : search(q); };
 function pick(m){
   if (m===mode) return;
   ++searchId; ++loadId; note('');
   setMode(m);
+  ring=null; rooms=[]; results=[]; $('strip').replaceChildren();
   if (lastQ) run(lastQ);
-  else if (m==='dream') $('q').focus();
+  else {
+    if (m!=='dream'){ demo(); $('info').textContent='Demo room. Drag to look, WASD or joystick to walk.'; }
+    if (m!=='360') $('q').focus();
+  }
 }
 $('m360').onclick = () => pick('360');
+$('msur').onclick = () => pick('surround');
 $('mdream').onclick = () => pick('dream');
 
 /* ---------- loading ---------- */
@@ -397,7 +522,11 @@ $('file').onchange = async e => {
   if (!imgs.length) return note('Could not open that file.', 3000);
   const pano = imgs.length===1 && Math.abs(imgs[0][0].width/imgs[0][0].height-2)<.05;
   if (pano){ setMode('360'); show(imgs[0][0]); results=[]; strip(); $('info').textContent=imgs[0][1]; note(''); }
-  else {
+  else if (mode==='surround'){
+    rooms=[]; $('strip').replaceChildren();
+    bake(imgs.slice(0,RING).map(([img,name]) => ({img, item:{title:name, src:'My device', page:'#', by:'', lic:''}})));
+    note('Look around and walk ↑', 3000);
+  } else {
     setMode('dream'); clearDream(); $('info').textContent='My photos'; note('Walk forward ↑', 3000);
     imgs.forEach(([img,name]) => addPhoto(img, {title:name, src:'My device', page:'#', by:'', lic:''}));
   }
@@ -454,6 +583,7 @@ renderer.setAnimationLoop(now => {
   camera.rotation.set(pitch, yaw, 0);
   mat.uniforms.fade.value = Math.min(1, mat.uniforms.fade.value + dt*2);
   if (mode==='dream') updateDream(now);
+  if (mode==='surround') creditFacing();
   renderer.render(mode==='dream' ? dream : scene, camera);
 });
 demo();
