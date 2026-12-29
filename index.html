@@ -42,6 +42,7 @@ p{opacity:.7;margin:4px 0 16px}
 <div id="menu" class="panel">
   <h1>Inside 360</h1>
   <p>Pick a scene or type a subject, then walk into it.</p>
+  <div class="row"><button type="button" id="m360" class="on">360 · stand inside</button><button type="button" id="mdream">Dream Walk · photos</button></div>
   <form class="row" id="form">
     <input id="q" placeholder="Rome, cave, library, Tokyo…" autocomplete="off">
     <button class="go">Enter</button>
@@ -50,10 +51,10 @@ p{opacity:.7;margin:4px 0 16px}
   <p style="margin-bottom:6px">Sources</p>
   <div class="row" id="sources"></div>
   <div class="row">
-    <button id="upload">Open my own 360 photo</button>
+    <button id="upload">Use my own photos</button>
     <button id="close">Close</button>
   </div>
-  <input type="file" id="file" accept="image/*" hidden>
+  <input type="file" id="file" accept="image/*" multiple hidden>
 </div>
 
 <script type="module">
@@ -182,6 +183,131 @@ async function archive(q){
 const SOURCES = {'Wikimedia':commons, 'Poly Haven':polyhaven, 'Internet Archive':archive};
 const active = new Set(Object.keys(SOURCES));
 
+/* ---------- dream walk: ordinary photos floating along a path ---------- */
+let mode = '360', photos = [], trackLen = 70, shown = null, lastQ = '';
+const dream = new THREE.Scene();
+dream.background = new THREE.Color(0x0c0f12);
+const floor = new THREE.GridHelper(120, 60, 0x4a4033, 0x282a2e);
+dream.add(floor);
+const dustPos = new Float32Array(900*3).map((_,i) => i%3===1 ? Math.random()*9 : (Math.random()-.5)*60);
+const dust = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(dustPos,3)),
+  new THREE.PointsMaterial({color:0xe8b04b, size:.05, transparent:true, opacity:.7}));
+dream.add(dust);
+
+async function commonsPhotos(q){
+  const j = await getJSON('https://commons.wikimedia.org/w/api.php?' + new URLSearchParams({
+    action:'query', format:'json', origin:'*', generator:'search', gsrnamespace:6, gsrlimit:40,
+    gsrsearch:`${q} filetype:bitmap filew:>900`, prop:'imageinfo', iiprop:'url|size|extmetadata', iiurlwidth:960}));
+  return Object.values(j.query?.pages || {}).sort((a,b) => a.index-b.index).flatMap(p => {
+    const i=p.imageinfo?.[0]; if(!i) return [];
+    const m=i.extmetadata||{};
+    return [{src:'Wikimedia', title:p.title.replace(/^File:|\.\w+$/g,''), url:i.thumburl||i.url, page:i.descriptionurl,
+      by:plain(m.Artist?.value), lic:m.LicenseShortName?.value||''}];
+  });
+}
+
+async function archivePhotos(q){
+  const clean = q.replace(/[^\p{L}\p{N} ]/gu,'');
+  const j = await getJSON('https://archive.org/advancedsearch.php?' + new URLSearchParams({
+    q:`(${clean}) AND mediatype:image`, 'fl[]':'identifier', rows:12, output:'json'}));
+  const items = await Promise.all(j.response.docs.map(async d => {
+    const m = await getJSON(`https://archive.org/metadata/${d.identifier}`).catch(() => null);
+    const f = m?.files?.find(f => /\.(jpe?g|png)$/i.test(f.name) && f.source==='original' && +f.size < 8e6);
+    if (!f) return null;
+    return {src:'Internet Archive', title:[m.metadata.title].flat()[0] || d.identifier,
+      url:`https://archive.org/cors/${d.identifier}/${encodeURIComponent(f.name)}`,
+      page:`https://archive.org/details/${d.identifier}`, by:[m.metadata.creator].flat()[0]||'',
+      lic:m.metadata.licenseurl ? 'see licence' : 'licence not stated'};
+  }));
+  return items.filter(Boolean);
+}
+
+function clearDream(){
+  for (const m of photos){ dream.remove(m); m.material.uniforms.map.value.dispose(); m.material.dispose(); m.geometry.dispose(); }
+  photos=[]; shown=null; me.set(0,0);
+}
+
+function addPhoto(img, item){
+  const k = Math.min(1, 1280/Math.max(img.width,img.height));
+  const c = document.createElement('canvas'); c.width=img.width*k|0; c.height=img.height*k|0;
+  c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+  const tex = new THREE.CanvasTexture(c);
+  const a = img.width/img.height, h = a>1.4 ? 5/a : 3.6, w = h*a;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w,h), new THREE.ShaderMaterial({
+    transparent:true, depthWrite:false, side:THREE.DoubleSide,
+    uniforms:{map:{value:tex}, alpha:{value:0}},
+    vertexShader:`varying vec2 u; void main(){ u=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+    fragmentShader:`uniform sampler2D map; uniform float alpha; varying vec2 u;
+      void main(){ vec2 t=vec2(gl_FrontFacing?u.x:1.-u.x, u.y);
+        vec2 e=smoothstep(vec2(0.),vec2(.12),u)*smoothstep(vec2(0.),vec2(.12),1.-u);
+        gl_FragColor=vec4(texture2D(map,t).rgb, e.x*e.y*alpha); }`}));
+  const n = photos.length;
+  m.userData = {item, x:[-3.4,3.4,0][n%3] + (Math.random()-.5)*1.2, y:2 + (Math.random()-.5)*.8};
+  m.rotation.y = -m.userData.x*.1;
+  photos.push(m); dream.add(m);
+  trackLen = Math.max(70, photos.length*5);
+}
+
+async function fillDream(items, id){
+  let next = 0;
+  await Promise.all([0,1,2,3].map(async () => {
+    while (next < items.length && id === searchId){
+      const item = items[next++];
+      try{ const img = await loadImage(item.url); if(id !== searchId) return; addPhoto(img,item);
+        if(photos.length===1) note('Walk forward ↑', 3000);
+      }catch{}
+    }
+  }));
+  if (id===searchId && !photos.length) note('Those photos would not load. Try another subject.', 5000);
+}
+
+async function searchDream(q){
+  const id = ++searchId; ++loadId;
+  $('menu').hidden=true; clearDream(); $('info').textContent='Dream Walk: '+q; note(`Gathering “${q}”…`);
+  const jobs = [['Wikimedia',commonsPhotos],['Internet Archive',archivePhotos]].filter(([n]) => active.has(n));
+  if (!jobs.length) jobs.push(['Wikimedia',commonsPhotos]);
+  const out = await Promise.allSettled(jobs.map(([,f]) => f(q)));
+  if (id!==searchId) return;
+  const lists = out.map(o => o.value||[]), items=[];
+  for (let k=0;k<40;k++) for (const l of lists) if(l[k]) items.push(l[k]);
+  const failed = jobs.filter((_,k) => out[k].status==='rejected').map(j => j[0]);
+  if (!items.length) return note(failed.length ? `Could not reach: ${failed.join(', ')}` : 'No photos found. Try another word.', 6000);
+  await fillDream(items.slice(0,36), id);
+}
+
+function updateDream(t){
+  const cz = me.y, step = trackLen/(photos.length||1);
+  let best=null, bd=1e9;
+  photos.forEach((m,n) => {
+    const base = -(n+1)*step, half = trackLen/2;
+    const d = ((((cz-base+half) % trackLen)+trackLen) % trackLen) - half;   // >0 means ahead
+    m.position.set(m.userData.x, m.userData.y + Math.sin(t/1400+n)*.08, cz-d);
+    const near = THREE.MathUtils.smoothstep(Math.abs(d), .5, 3.5);
+    m.material.uniforms.alpha.value = near * (1-THREE.MathUtils.smoothstep(Math.abs(d), 20, 34));
+    const ahead = d*Math.cos(yaw);
+    if (ahead>1.5 && ahead<bd){ bd=ahead; best=m; }
+  });
+  floor.position.z = dust.position.z = Math.round(cz/20)*20;
+  if (best && best!==shown){ shown=best; credit(best.userData.item); }
+}
+
+function setMode(m){
+  mode=m; me.set(0,0); yaw=pitch=0;
+  $('m360').classList.toggle('on', m==='360'); $('mdream').classList.toggle('on', m==='dream');
+  $('strip').hidden = m==='dream';
+  [...$('sources').children].forEach(b => b.hidden = m==='dream' && b.textContent==='Poly Haven');
+}
+const run = q => { lastQ=q; mode==='dream' ? searchDream(q) : search(q); };
+function pick(m){
+  if (m===mode) return;
+  ++searchId; ++loadId; note('');
+  setMode(m);
+  if (lastQ) run(lastQ);
+  else if (m==='dream') $('q').focus();
+}
+$('m360').onclick = () => pick('360');
+$('mdream').onclick = () => pick('dream');
+
 /* ---------- loading ---------- */
 let results = [], current = -1, searchId = 0, loadId = 0, noteTimer;
 function note(text, ms){ clearTimeout(noteTimer); $('status').textContent=text; $('status').hidden=!text;
@@ -245,7 +371,7 @@ async function search(q){
 
 /* ---------- UI ---------- */
 ['forest','beach','mountain','church','museum','cave','desert','snow','castle','night sky','studio','city'].forEach(s => {
-  const b = document.createElement('button'); b.textContent=s; b.onclick=()=>{ $('q').value=s; search(s); }; $('presets').append(b);
+  const b = document.createElement('button'); b.textContent=s; b.onclick=()=>{ $('q').value=s; run(s); }; $('presets').append(b);
 });
 Object.keys(SOURCES).forEach(n => {
   const b = document.createElement('button'); b.textContent=n; b.className='on';
@@ -253,19 +379,28 @@ Object.keys(SOURCES).forEach(n => {
     b.classList.toggle('on', active.has(n)); };
   $('sources').append(b);
 });
-$('form').onsubmit = e => { e.preventDefault(); const q=$('q').value.trim(); if(q){ $('q').blur(); search(q); } };
+$('form').onsubmit = e => { e.preventDefault(); const q=$('q').value.trim(); if(q){ $('q').blur(); run(q); } };
 $('menuBtn').onclick = () => $('menu').hidden = !$('menu').hidden;
 $('close').onclick = () => $('menu').hidden = true;
 $('upload').onclick = () => $('file').click();
 $('file').onchange = async e => {
-  const f = e.target.files[0]; if(!f) return;
-  const url = URL.createObjectURL(f);
-  try{
-    const img = await loadImage(url); ++searchId; ++loadId; show(img); results=[]; strip();
-    $('info').textContent = f.name; $('menu').hidden=true;
-    note(Math.abs(img.width/img.height-2)>.05 ? 'This is not a 2:1 360° photo, so it will look stretched.' : '', 4000);
-  }catch{ note('Could not open that file.', 3000); }
-  URL.revokeObjectURL(url); e.target.value='';
+  const files=[...e.target.files]; if(!files.length) return;
+  const id=++searchId; ++loadId; lastQ=''; $('menu').hidden=true; note('Opening…');
+  const imgs=[];
+  for (const f of files.slice(0,36)){
+    const url=URL.createObjectURL(f);
+    try{ imgs.push([await loadImage(url), f.name]); }catch{}
+    URL.revokeObjectURL(url);
+  }
+  e.target.value='';
+  if (id!==searchId) return;
+  if (!imgs.length) return note('Could not open that file.', 3000);
+  const pano = imgs.length===1 && Math.abs(imgs[0][0].width/imgs[0][0].height-2)<.05;
+  if (pano){ setMode('360'); show(imgs[0][0]); results=[]; strip(); $('info').textContent=imgs[0][1]; note(''); }
+  else {
+    setMode('dream'); clearDream(); $('info').textContent='My photos'; note('Walk forward ↑', 3000);
+    imgs.forEach(([img,name]) => addPhoto(img, {title:name, src:'My device', page:'#', by:'', lic:''}));
+  }
 };
 
 /* ---------- movement ---------- */
@@ -310,12 +445,16 @@ renderer.setAnimationLoop(now => {
   const l = Math.hypot(f,s); if(l>1){f/=l;s/=l;}
   me.x += (-Math.sin(yaw)*f + Math.cos(yaw)*s) * 2.8*dt;
   me.y += (-Math.cos(yaw)*f - Math.sin(yaw)*s) * 2.8*dt;
-  if (me.length() > LIMIT) me.setLength(LIMIT);
+  if (mode==='dream'){
+    me.x = THREE.MathUtils.clamp(me.x, -5, 5);
+    if (!l && photos.length && $('menu').hidden) me.y -= .35*dt;    // gentle drift
+  } else if (me.length() > LIMIT) me.setLength(LIMIT);
   step += Math.min(l,1)*dt*8;
   camera.position.set(me.x, H + Math.sin(step)*.04*Math.min(l,1), me.y);
   camera.rotation.set(pitch, yaw, 0);
   mat.uniforms.fade.value = Math.min(1, mat.uniforms.fade.value + dt*2);
-  renderer.render(scene, camera);
+  if (mode==='dream') updateDream(now);
+  renderer.render(mode==='dream' ? dream : scene, camera);
 });
 demo();
 </script>
