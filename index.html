@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Inside 360</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#0c0f12;color:#f2efe8;font:14px system-ui,sans-serif}
+canvas{display:block;touch-action:none}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;background:#ffffff14;border:1px solid #ffffff2b;border-radius:999px;padding:8px 14px}
+button.on,button.go{background:#e8b04b;border-color:#e8b04b;color:#161108;font-weight:600}
+.panel{background:#10141ae8;backdrop-filter:blur(10px);border:1px solid #ffffff1f;border-radius:18px}
+#menu{position:fixed;inset:0;margin:auto;width:min(560px,94vw);height:max-content;max-height:92vh;overflow:auto;padding:22px}
+h1{font-size:30px;letter-spacing:-.5px}
+p{opacity:.7;margin:4px 0 16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+#q{flex:1;min-width:160px;background:#0006;border:1px solid #ffffff33;border-radius:999px;padding:9px 16px}
+#top{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;display:flex;justify-content:space-between;gap:8px;pointer-events:none}
+#top>*{pointer-events:auto}
+#info{padding:8px 14px;max-width:62vw;font-size:12px;border-radius:14px}
+#info a{color:#e8b04b}
+#strip{position:fixed;bottom:calc(10px + env(safe-area-inset-bottom));left:150px;right:10px;display:flex;gap:8px;overflow-x:auto}
+#strip img{width:108px;height:54px;object-fit:cover;border-radius:10px;border:2px solid transparent;cursor:pointer;flex:none;background:#222}
+#strip img.on{border-color:#e8b04b}
+#joy{position:fixed;left:18px;bottom:calc(18px + env(safe-area-inset-bottom));width:112px;height:112px;border-radius:50%;background:#0007;border:1px solid #fff4;touch-action:none}
+#knob{position:absolute;left:34px;top:34px;width:44px;height:44px;border-radius:50%;background:#e8b04b;pointer-events:none}
+#status{position:fixed;left:50%;top:70px;transform:translateX(-50%);padding:8px 16px;max-width:90vw;text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="top">
+  <button id="menuBtn">☰ Scenes</button>
+  <div id="info" class="panel">Demo room. Drag to look, WASD or joystick to walk.</div>
+</div>
+<div id="status" class="panel" hidden></div>
+<div id="strip"></div>
+<div id="joy"><div id="knob"></div></div>
+
+<div id="menu" class="panel">
+  <h1>Inside 360</h1>
+  <p>Pick a scene or type a subject, then walk into it.</p>
+  <form class="row" id="form">
+    <input id="q" placeholder="Rome, cave, library, Tokyo…" autocomplete="off">
+    <button class="go">Enter</button>
+  </form>
+  <div class="row" id="presets"></div>
+  <p style="margin-bottom:6px">Sources</p>
+  <div class="row" id="sources"></div>
+  <div class="row">
+    <button id="upload">Open my own 360 photo</button>
+    <button id="close">Close</button>
+  </div>
+  <input type="file" id="file" accept="image/*" hidden>
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const $ = id => document.getElementById(id);
+const H = 1.6, R = 30, LIMIT = 6;          // eye height, dome radius, walk radius
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, .05, 200);
+camera.rotation.order = 'YXZ';
+
+// Grounded dome: the lower half of the panorama is flattened into a real floor,
+// so walking gives a sense of moving through the place.
+const geo = new THREE.SphereGeometry(1, 180, 120);
+const pos = geo.attributes.position, v = new THREE.Vector3();
+for (let i=0;i<pos.count;i++){
+  v.fromBufferAttribute(pos,i).normalize();
+  const t = v.y < 0 ? Math.min(H / -v.y, R) : R;
+  pos.setXYZ(i, v.x*t, H + v.y*t, v.z*t);
+}
+const mat = new THREE.ShaderMaterial({
+  side: THREE.DoubleSide,
+  uniforms: {map:{value:null}, fade:{value:1}},
+  vertexShader: `varying vec3 p; void main(){ p=position;
+    gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform sampler2D map; uniform float fade; varying vec3 p;
+    void main(){ vec3 d=normalize(p-vec3(0.,${H.toFixed(2)},0.));
+      vec2 uv=vec2(atan(d.z,d.x)/6.2831853+.5, asin(clamp(d.y,-1.,1.))/3.14159265+.5);
+      gl_FragColor=vec4(texture2D(map,uv).rgb*fade,1.); }`
+});
+scene.add(new THREE.Mesh(geo, mat));
+
+let yaw = 0, pitch = 0;
+const me = new THREE.Vector2();
+function show(source){
+  const max = Math.min(renderer.capabilities.maxTextureSize, 4096);
+  const c = document.createElement('canvas');
+  c.width = Math.min(source.width, max); c.height = c.width/2;
+  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+  const tex = new THREE.CanvasTexture(c);
+  tex.generateMipmaps = false; tex.minFilter = THREE.LinearFilter; // avoids a seam
+  mat.uniforms.map.value?.dispose();
+  mat.uniforms.map.value = tex;
+  mat.uniforms.fade.value = 0;
+  me.set(0,0);
+}
+
+function demo(){
+  const c = document.createElement('canvas'); c.width=2048; c.height=1024;
+  const g = c.getContext('2d');
+  const sky = g.createLinearGradient(0,0,0,512);
+  sky.addColorStop(0,'#101a3a'); sky.addColorStop(1,'#e59a62');
+  g.fillStyle=sky; g.fillRect(0,0,2048,512);
+  g.fillStyle='#fff';
+  for(let i=0;i<300;i++) g.fillRect(Math.random()*2048, Math.random()*300, 2, 2);
+  g.fillStyle='#2b2a35';
+  for(let x=0;x<2048;x+=64){ const h=30+Math.random()*110; g.fillRect(x,512-h,50,h); }
+  g.fillStyle='#3a332c'; g.fillRect(0,512,2048,512);
+  g.strokeStyle='#8a7a66';
+  for(let x=0;x<=2048;x+=64){ g.beginPath(); g.moveTo(x,512); g.lineTo(x,1024); g.stroke(); }
+  for(let y=520,s=6;y<1024;y+=s,s*=1.25){ g.beginPath(); g.moveTo(0,y); g.lineTo(2048,y); g.stroke(); }
+  show(c);
+}
+
+/* ---------- image sources ---------- */
+const getJSON = async url => { const r = await fetch(url); if(!r.ok) throw new Error(r.status); return r.json(); };
+const plain = html => new DOMParser().parseFromString(html||'', 'text/html').body.textContent.trim();
+
+async function commons(q){
+  const terms = [`${q} equirectangular`, `${q} 360 panorama`, `${q} photosphere`];
+  const pages = await Promise.all(terms.map(t => getJSON(
+    'https://commons.wikimedia.org/w/api.php?' + new URLSearchParams({
+      action:'query', format:'json', origin:'*', generator:'search', gsrnamespace:6, gsrlimit:30,
+      gsrsearch:`${t} filetype:bitmap filew:>1999`, prop:'imageinfo',
+      iiprop:'url|size|extmetadata', iiurlwidth:3840
+    })).then(j => Object.values(j.query?.pages || {})).catch(() => null)));
+  if (pages.every(p => p === null)) throw new Error('unreachable');
+  return pages.flatMap(p => p || []).flatMap(p => {
+    const i = p.imageinfo?.[0];
+    if (!i || Math.abs(i.width/i.height - 2) > .03) return [];   // only full 360×180
+    const m = i.extmetadata || {};
+    return [{src:'Wikimedia', title:p.title.replace(/^File:|\.\w+$/g,''), url:i.thumburl||i.url,
+      thumb:(i.thumburl||i.url).replace(/\/\d+px-/, '/330px-'), page:i.descriptionurl,
+      by:plain(m.Artist?.value), lic:m.LicenseShortName?.value || ''}];
+  });
+}
+
+let hdris;
+async function polyhaven(q){
+  hdris ||= await getJSON('https://api.polyhaven.com/assets?type=hdris');
+  const words = q.toLowerCase().split(/\s+/);
+  return Object.entries(hdris)
+    .filter(([id,a]) => { const hay=[id,a.name,...(a.tags||[]),...(a.categories||[])].join(' ').toLowerCase();
+      return words.every(w => hay.includes(w)); })
+    .sort((a,b) => (b[1].download_count||0)-(a[1].download_count||0))
+    .slice(0,12)
+    .map(([id,a]) => ({src:'Poly Haven', title:a.name,
+      url:`https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/${id}.jpg`,
+      thumb:`https://cdn.polyhaven.com/asset_img/thumbs/${id}.png?height=108`,
+      page:`https://polyhaven.com/a/${id}`, by:Object.keys(a.authors||{}).join(', '), lic:'CC0'}));
+}
+
+async function archive(q){
+  const clean = q.replace(/[^\p{L}\p{N} ]/gu,'');
+  const j = await getJSON('https://archive.org/advancedsearch.php?' + new URLSearchParams({
+    q:`(${clean}) AND (equirectangular OR photosphere OR "360 panorama") AND mediatype:image`,
+    'fl[]':'identifier', rows:8, output:'json'}));
+  const items = await Promise.all(j.response.docs.map(async d => {
+    const m = await getJSON(`https://archive.org/metadata/${d.identifier}`).catch(() => null);
+    const f = m?.files?.find(f => /\.(jpe?g|png)$/i.test(f.name) && f.source==='original' && +f.size < 25e6);
+    if (!f) return null;
+    return {src:'Internet Archive', title:[m.metadata.title].flat()[0] || d.identifier,
+      url:`https://archive.org/cors/${d.identifier}/${encodeURIComponent(f.name)}`,
+      thumb:`https://archive.org/services/img/${d.identifier}`,
+      page:`https://archive.org/details/${d.identifier}`,
+      by:[m.metadata.creator].flat()[0] || '', lic:m.metadata.licenseurl ? 'see licence' : 'licence not stated'};
+  }));
+  return items.filter(Boolean);
+}
+
+const SOURCES = {'Wikimedia':commons, 'Poly Haven':polyhaven, 'Internet Archive':archive};
+const active = new Set(Object.keys(SOURCES));
+
+/* ---------- loading ---------- */
+let results = [], current = -1, searchId = 0, loadId = 0, noteTimer;
+function note(text, ms){ clearTimeout(noteTimer); $('status').textContent=text; $('status').hidden=!text;
+  if(ms) noteTimer=setTimeout(() => $('status').hidden=true, ms); }
+
+const loadImage = url => new Promise((ok,no) => {
+  const img = new Image(); img.crossOrigin='anonymous';
+  const t = setTimeout(() => { img.src=''; no(new Error('timeout')); }, 30000);
+  img.onload = () => { clearTimeout(t); ok(img); };
+  img.onerror = () => { clearTimeout(t); no(new Error('load')); };
+  img.src = url;
+});
+
+async function open(i, tries=0){
+  if (!results.length) return note('No loadable panorama. Try another subject.', 4000);
+  const id = ++loadId, item = results[i];
+  note('Entering ' + item.title + '…');
+  try{
+    const img = await loadImage(item.url);
+    if (id !== loadId) return;
+    if (Math.abs(img.width/img.height - 2) > .05) throw new Error('not 360');
+    show(img); current=i; credit(item); note('');
+    [...$('strip').children].forEach((el,n) => el.classList.toggle('on', n===i));
+  }catch(e){
+    if (id !== loadId) return;
+    results.splice(i,1); strip();                // drop broken ones, try the next
+    if (tries < 5) return open(i % (results.length||1), tries+1);
+    note('Those images would not load. Try another subject.', 4000);
+  }
+}
+
+function credit(item){
+  const el = $('info'); el.textContent='';
+  const b = document.createElement('b'); b.textContent=item.title;
+  const a = document.createElement('a'); a.href=item.page; a.target='_blank'; a.rel='noopener'; a.textContent=item.src;
+  el.append(b, document.createElement('br'), [item.by,item.lic].filter(Boolean).join(' · ') + ' · ', a);
+}
+
+function strip(){
+  $('strip').replaceChildren(...results.map((r,n) => {
+    const im = new Image(); im.src=r.thumb; im.title=`${r.title} (${r.src})`; im.alt=r.title; im.onclick=()=>open(n); return im;
+  }));
+}
+
+async function search(q){
+  const id = ++searchId; ++loadId;
+  $('menu').hidden = true; note(`Searching “${q}”…`);
+  const names = [...active];
+  const out = await Promise.allSettled(names.map(n => SOURCES[n](q)));
+  if (id !== searchId) return;
+  const lists = out.map(o => o.value || []);
+  const failed = names.filter((n,k) => out[k].status==='rejected');
+  const seen = new Set(); results = [];
+  for (let k=0; k<40; k++) for (const l of lists)        // mix sources
+    if (l[k] && !seen.has(l[k].url)) { seen.add(l[k].url); results.push(l[k]); }
+  strip();
+  if (!results.length) return note(failed.length ? `Could not reach: ${failed.join(', ')}` : 'No 360° images found. Try a broader word in English.', 6000);
+  await open(0);
+  if (failed.length && id===searchId) note(`Could not reach: ${failed.join(', ')}`, 4000);
+}
+
+/* ---------- UI ---------- */
+['forest','beach','mountain','church','museum','cave','desert','snow','castle','night sky','studio','city'].forEach(s => {
+  const b = document.createElement('button'); b.textContent=s; b.onclick=()=>{ $('q').value=s; search(s); }; $('presets').append(b);
+});
+Object.keys(SOURCES).forEach(n => {
+  const b = document.createElement('button'); b.textContent=n; b.className='on';
+  b.onclick = () => { if(active.has(n) && active.size>1) active.delete(n); else active.add(n);
+    b.classList.toggle('on', active.has(n)); };
+  $('sources').append(b);
+});
+$('form').onsubmit = e => { e.preventDefault(); const q=$('q').value.trim(); if(q){ $('q').blur(); search(q); } };
+$('menuBtn').onclick = () => $('menu').hidden = !$('menu').hidden;
+$('close').onclick = () => $('menu').hidden = true;
+$('upload').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if(!f) return;
+  const url = URL.createObjectURL(f);
+  try{
+    const img = await loadImage(url); ++searchId; ++loadId; show(img); results=[]; strip();
+    $('info').textContent = f.name; $('menu').hidden=true;
+    note(Math.abs(img.width/img.height-2)>.05 ? 'This is not a 2:1 360° photo, so it will look stretched.' : '', 4000);
+  }catch{ note('Could not open that file.', 3000); }
+  URL.revokeObjectURL(url); e.target.value='';
+};
+
+/* ---------- movement ---------- */
+const canvas = renderer.domElement, pointers = new Map(), keys = new Set();
+let pinch = 0;
+const zoom = d => { camera.fov = THREE.MathUtils.clamp(camera.fov+d, 35, 95); camera.updateProjectionMatrix(); };
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId,[e.clientX,e.clientY]); pinch=0; };
+canvas.onpointermove = e => {
+  const p = pointers.get(e.pointerId); if(!p) return;
+  const dx=e.clientX-p[0], dy=e.clientY-p[1]; p[0]=e.clientX; p[1]=e.clientY;
+  if (pointers.size === 2){
+    const [a,b]=[...pointers.values()], d=Math.hypot(a[0]-b[0],a[1]-b[1]);
+    if (pinch) zoom((pinch-d)*.15); pinch=d; return;
+  }
+  const k = camera.fov/innerHeight*Math.PI/180;
+  yaw += dx*k; pitch = THREE.MathUtils.clamp(pitch+dy*k, -1.5, 1.5);
+};
+canvas.onpointerup = canvas.onpointercancel = e => { pointers.delete(e.pointerId); pinch=0; };
+canvas.onwheel = e => zoom(e.deltaY*.03);
+addEventListener('keydown', e => { if(e.target.tagName!=='INPUT') keys.add(e.code); });
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+
+const joy = $('joy'), stick = {x:0,y:0};
+function steer(e){
+  const r=joy.getBoundingClientRect(); let x=(e.clientX-r.left-56)/44, y=(e.clientY-r.top-56)/44;
+  const l=Math.hypot(x,y); if(l>1){x/=l;y/=l;}
+  stick.x=x; stick.y=y; $('knob').style.transform=`translate(${x*34}px,${y*34}px)`;
+}
+joy.onpointerdown = e => { joy.setPointerCapture(e.pointerId); steer(e); };
+joy.onpointermove = e => { if(joy.hasPointerCapture(e.pointerId)) steer(e); };
+joy.onpointerup = joy.onpointercancel = () => { stick.x=stick.y=0; $('knob').style.transform=''; };
+
+addEventListener('resize', () => { camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+
+const key = (...c) => c.some(k => keys.has(k)) ? 1 : 0;
+let last = performance.now(), step = 0;
+renderer.setAnimationLoop(now => {
+  const dt = Math.min((now-last)/1000, .05); last=now;
+  let f = key('KeyW','ArrowUp') - key('KeyS','ArrowDown') - stick.y;
+  let s = key('KeyD','ArrowRight') - key('KeyA','ArrowLeft') + stick.x;
+  const l = Math.hypot(f,s); if(l>1){f/=l;s/=l;}
+  me.x += (-Math.sin(yaw)*f + Math.cos(yaw)*s) * 2.8*dt;
+  me.y += (-Math.cos(yaw)*f - Math.sin(yaw)*s) * 2.8*dt;
+  if (me.length() > LIMIT) me.setLength(LIMIT);
+  step += Math.min(l,1)*dt*8;
+  camera.position.set(me.x, H + Math.sin(step)*.04*Math.min(l,1), me.y);
+  camera.rotation.set(pitch, yaw, 0);
+  mat.uniforms.fade.value = Math.min(1, mat.uniforms.fade.value + dt*2);
+  renderer.render(scene, camera);
+});
+demo();
+</script>
+</body>
+</html>
